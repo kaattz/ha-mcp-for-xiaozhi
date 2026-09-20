@@ -17,7 +17,6 @@ import aiohttp
 from mcp import types
 from mcp.server import Server
 import voluptuous as vol
-from voluptuous_openapi import convert
 
 from homeassistant.components.climate import DOMAIN as CLIMATE_DOMAIN
 from homeassistant.const import ATTR_ENTITY_ID
@@ -54,6 +53,7 @@ from .gateway_context import (
     should_inject_preferred_area_id,
     strip_room_metadata_for_direct_entity_target,
 )
+from .schema_compat import schema_to_openapi
 from .tool_schema import build_mcp_input_schema
 
 _LOGGER = logging.getLogger(__name__)
@@ -65,7 +65,9 @@ def _format_tool(
     gateway_context_enabled: bool = False,
 ) -> types.Tool:
     """Format tool specification."""
-    input_schema = convert(tool.parameters, custom_serializer=custom_serializer)
+    input_schema = schema_to_openapi(
+        tool.parameters, custom_serializer=custom_serializer
+    )
     description = tool.description or ""
     if gateway_context_enabled and should_inject_preferred_area_id(tool.name, False):
         description = f"{description}\n\n{GATEWAY_ROOM_PROMPT}".strip()
