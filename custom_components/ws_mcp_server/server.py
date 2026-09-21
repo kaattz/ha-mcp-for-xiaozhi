@@ -54,6 +54,7 @@ from .gateway_context import (
     strip_room_metadata_for_direct_entity_target,
 )
 from .schema_compat import schema_to_openapi
+from .tool_names import resolve_tool_name
 from .tool_schema import build_mcp_input_schema
 
 _LOGGER = logging.getLogger(__name__)
@@ -321,7 +322,11 @@ async def create_server(
                         )
                     custom_tool_name, custom_arguments = custom_call
                     llm_api = await get_api_instance()
-                    if not _has_tool(llm_api, custom_tool_name):
+                    resolved_tool_name = resolve_tool_name(
+                        (tool.name for tool in llm_api.tools),
+                        custom_tool_name,
+                    )
+                    if resolved_tool_name is None:
                         return _json_response(
                             {
                                 "status": "ac_custom_tool_not_found",
@@ -339,7 +344,7 @@ async def create_server(
                     try:
                         tool_response = await llm_api.async_call_tool(
                             llm.ToolInput(
-                                tool_name=custom_tool_name,
+                                tool_name=resolved_tool_name,
                                 tool_args=custom_arguments,
                             )
                         )
@@ -349,7 +354,7 @@ async def create_server(
                                 "success": False,
                                 "error": (
                                     f"Error calling custom AC control tool "
-                                    f"{custom_tool_name}: {e}"
+                                    f"{resolved_tool_name}: {e}"
                                 ),
                             }
                         )
@@ -559,19 +564,21 @@ async def _fetch_active_context(gateway_url: str | None):
 
 
 def _tool_supports_preferred_area_id(llm_api: llm.APIInstance, tool_name: str) -> bool:
-    if not _has_tool(llm_api, tool_name):
+    resolved_tool = _resolve_tool(llm_api, tool_name)
+    if resolved_tool is None:
         return False
-    for tool in llm_api.tools:
-        if tool.name == tool_name:
-            return _has_preferred_area_slot(tool)
-    return False
+    return _has_preferred_area_slot(resolved_tool)
 
 
-def _has_tool(llm_api: llm.APIInstance, tool_name: str) -> bool:
+def _resolve_tool(llm_api: llm.APIInstance, tool_name: str) -> llm.Tool | None:
+    """Return the exposed tool matching tool_name, including its domain prefix."""
+    name = resolve_tool_name((tool.name for tool in llm_api.tools), tool_name)
+    if name is None:
+        return None
     for tool in llm_api.tools:
-        if tool.name == tool_name:
-            return True
-    return False
+        if tool.name == name:
+            return tool
+    return None
 
 
 def _area_names(hass: HomeAssistant) -> list[str]:
