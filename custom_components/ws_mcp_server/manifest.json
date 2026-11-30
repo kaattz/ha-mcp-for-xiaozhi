@@ -8,7 +8,7 @@
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/c1pher-cn/ha-mcp-for-xiaozhi/issues",
-  "requirements": ["mcp>=1.25.0,<2.0.0", "pypinyin==0.55.0"],
-  "version": "0.4.2"
+  "requirements": ["mcp>=1.25.0,<3.0.0", "pypinyin==0.55.0"],
+  "version": "0.4.3"
 }
 

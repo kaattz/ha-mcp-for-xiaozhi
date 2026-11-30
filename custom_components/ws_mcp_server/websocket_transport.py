@@ -3,7 +3,6 @@ import anyio
 import asyncio
 import aiohttp
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-from mcp import types
 from mcp.shared.message import SessionMessage
 
 from homeassistant.components import conversation
@@ -12,6 +11,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import llm
 
 from .const import CONF_GATEWAY_URL, DEFAULT_GATEWAY_URL, DOMAIN
+from .sdk_compat import decode_message, encode_message
 from .server import create_server
 from .session import Session
 from .types import WsMCPServerConfigEntry
@@ -87,7 +87,7 @@ async def _connect_to_client(hass: HomeAssistant, entry: WsMCPServerConfigEntry)
                             if msg.type == aiohttp.WSMsgType.TEXT:
                                 try:
                                     json_data = msg.json()
-                                    message = types.JSONRPCMessage.model_validate(json_data)
+                                    message = decode_message(json_data)
                                     #_LOGGER.info("mcp reader: %s", message)
                                     #await read_stream_writer.send(message)
                                     session_message = SessionMessage(message)
@@ -109,7 +109,7 @@ async def _connect_to_client(hass: HomeAssistant, entry: WsMCPServerConfigEntry)
                             _LOGGER.info("mcp writer: %s", session_message)
                             # 从 SessionMessage 中提取实际的 JSONRPCMessage
                             actual_message = session_message.message
-                            await ws.send_str(actual_message.model_dump_json(by_alias=True, exclude_none=True))
+                            await ws.send_str(encode_message(actual_message))
                         _LOGGER.info("disconnect websocket")
                         nonlocal bReConnect
                         bReConnect = False

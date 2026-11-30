@@ -54,6 +54,7 @@ from .gateway_context import (
     strip_room_metadata_for_direct_entity_target,
 )
 from .schema_compat import schema_to_openapi
+from .sdk_compat import new_server, register_prompts, register_tools
 from .tool_names import resolve_tool_name
 from .tool_schema import build_mcp_input_schema
 
@@ -100,8 +101,7 @@ async def create_server(
     if llm_api_id == STATELESS_LLM_API:
         llm_api_id = llm.LLM_API_ASSIST
 
-    server = Server("home-assistant")
-    #server = Server[Any]("home-assistant")
+    server = new_server("home-assistant")
 
     async def get_api_instance() -> llm.APIInstance:
         """Get the LLM API selected."""
@@ -144,7 +144,6 @@ async def create_server(
             )
         return llm_api, context_payload["tool_arguments"]
 
-    @server.list_prompts()  # type: ignore[no-untyped-call, misc]
     async def handle_list_prompts() -> list[types.Prompt]:
         llm_api = await get_api_instance()
         return [
@@ -154,7 +153,6 @@ async def create_server(
             )
         ]
 
-    @server.get_prompt()  # type: ignore[no-untyped-call, misc]
     async def handle_get_prompt(
         name: str, arguments: dict[str, str] | None
     ) -> types.GetPromptResult:
@@ -179,7 +177,6 @@ async def create_server(
             ],
         )
 
-    @server.list_tools()  # type: ignore[no-untyped-call, misc]
     async def list_tools() -> list[types.Tool]:
         """List available time tools."""
         llm_api = await get_api_instance()
@@ -194,7 +191,6 @@ async def create_server(
         ]
         return tools
 
-    @server.call_tool()  # type: ignore[no-untyped-call, misc]
     async def call_tool(name: str, arguments: dict) -> Sequence[types.TextContent]:
         """Handle calling tools."""
         if is_gateway_context_enabled(gateway_url):
@@ -358,7 +354,7 @@ async def create_server(
                                 ),
                             }
                         )
-                    return _json_response(tool_response)
+                    return _json_response(_tool_response_payload(tool_response))
                 try:
                     await _async_set_climate_hvac_mode(hass, entity_id, hvac_mode)
                 except (HomeAssistantError, vol.Invalid) as e:
@@ -520,15 +516,34 @@ async def create_server(
         return [
             types.TextContent(
                 type="text",
-                text=json.dumps(tool_response),
+                text=json.dumps(_tool_response_payload(tool_response)),
             )
         ]
 
+    register_prompts(server, handle_list_prompts, handle_get_prompt)
+    register_tools(server, list_tools, call_tool)
     return server
 
 
 def _json_response(payload: dict[str, Any]) -> list[types.TextContent]:
     return [types.TextContent(type="text", text=json.dumps(payload))]
+
+
+def _tool_response_payload(tool_response: Any) -> Any:
+    """Return the JSON-serializable payload of a Home Assistant tool result.
+
+    Home Assistant 2026.10 changed ``llm.APIInstance.async_call_tool`` to return
+    a ``llm.ToolResult`` dataclass (``{"data": ..., "error": bool}``) instead of
+    the raw ``JsonObjectType`` dict it returned through 2026.9. The dataclass is
+    not JSON serializable, so serializing it directly raises
+    ``TypeError: Object of type ToolResult is not JSON serializable`` and the
+    tool call fails over the wire. Unwrap ``data`` when present so one code path
+    serves both Home Assistant generations.
+    """
+    data = getattr(tool_response, "data", None)
+    if data is not None and not isinstance(tool_response, dict):
+        return data
+    return tool_response
 
 
 async def _async_set_climate_hvac_mode(
