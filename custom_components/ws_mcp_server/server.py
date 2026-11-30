@@ -180,7 +180,11 @@ async def create_server(
     async def list_tools() -> list[types.Tool]:
         """List available time tools."""
         llm_api = await get_api_instance()
-        _LOGGER.debug("MCP list tools count=%d", len(llm_api.tools))
+        # INFO, not DEBUG: a successful tools/list is the handshake the Xiaozhi
+        # cloud requires, and it closes the socket with code 4004 when this
+        # raises. Keeping one line at INFO makes "is the endpoint actually
+        # serving tools?" answerable from the log during a support session.
+        _LOGGER.info("mcp tools/list served %d tool(s)", len(llm_api.tools))
         tools = [
             _format_tool(
                 tool,

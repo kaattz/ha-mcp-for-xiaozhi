@@ -1,13 +1,14 @@
 import logging
 import anyio
 import asyncio
+import inspect
 import aiohttp
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp.shared.message import SessionMessage
 
 from homeassistant.components import conversation
 from homeassistant.const import CONF_LLM_HASS_API
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.helpers import llm
 
 from .const import CONF_GATEWAY_URL, DEFAULT_GATEWAY_URL, DOMAIN
@@ -37,6 +38,37 @@ def async_get_config_entry(hass: HomeAssistant) -> WsMCPServerConfigEntry:
     return config_entries[0]
 
 
+async def _context_with_admin_user(hass: HomeAssistant) -> Context:
+    """Return a Context carrying an admin user id, for authorized LLM API access.
+
+    A cloud-initiated MCP session has no inbound user, but Home Assistant 2026.11
+    only hands out an LLM API instance to an admin user. Home Assistant's own
+    ``mcp_server`` integration gets the user from the HTTP request; this
+    integration has no request to read, so it uses the first active admin.
+
+    The Context is still a real ``Context`` even when no admin exists: the
+    authorization check then rejects the call the same way Home Assistant would
+    for an unauthorized user, rather than crashing on a missing attribute.
+    """
+    return Context(user_id=await _first_admin_user_id(hass))
+
+
+async def _first_admin_user_id(hass: HomeAssistant) -> str | None:
+    """Return the first active admin user id, or None when there is none."""
+    auth = getattr(hass, "auth", None)
+    if auth is None:
+        return None
+    users = auth.async_get_users()
+    # AuthManager.async_get_users is a coroutine on current Home Assistant; guard
+    # against a synchronous implementation so this works either way.
+    if inspect.isawaitable(users):
+        users = await users
+    for user in users:
+        if getattr(user, "is_admin", False) and getattr(user, "is_active", True):
+            return user.id
+    return None
+
+
 async def _connect_loop(hass: HomeAssistant, entry: WsMCPServerConfigEntry) -> None:
     """Reconnect on failure loop."""
     while True:
@@ -61,7 +93,16 @@ async def _connect_to_client(hass: HomeAssistant, entry: WsMCPServerConfigEntry)
     _LOGGER.info("mcp websocket.py _connect_to_client")
     context = llm.LLMContext(
         platform=DOMAIN,
-        context={},  # Could be extended
+        # Home Assistant 2026.11 made llm.async_get_api authorize the caller:
+        # ``async_get_authorized_api_instance`` reads ``llm_context.context.user_id``
+        # and requires an admin user when the API sets ``requires_admin``. Passing a
+        # bare dict here made that read raise
+        # ``AttributeError: 'dict' object has no attribute 'user_id'``, which failed
+        # ``tools/list``; the Xiaozhi cloud answers a failed ``tools/list`` by closing
+        # the socket with code 4004, so the endpoint stayed "未连接".
+        # A real Context carrying an admin user id satisfies the check. There is no
+        # inbound user for a cloud-initiated session, so the first admin is used.
+        context=await _context_with_admin_user(hass),
         language="*",
         assistant=conversation.DOMAIN,
         device_id=None,
