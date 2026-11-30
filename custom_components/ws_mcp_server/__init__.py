@@ -70,10 +70,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: WsMCPServerConfigEntry) 
 
 async def async_unload_entry(hass: HomeAssistant, entry: WsMCPServerConfigEntry) -> bool:
     """Unload a config entry."""
+    # Stop the reconnect loop first so no new session is created, then close
+    # the sessions it owned.
+    try:
+        await websocket_transport.async_unload_entry(hass, entry)
+    except Exception as ex:  # noqa: BLE001 - unload must not raise
+        _LOGGER.error("MCP connect loop shutdown failed: %s", ex)
+
     # 清理资源
-    if DOMAIN in hass.data and entry.entry_id in hass.data[DOMAIN]:
-        session_manager = hass.data[DOMAIN][entry.entry_id]["session_manager"]
-        session_manager.close()
-        hass.data[DOMAIN].pop(entry.entry_id)
-    
+    entry_data = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    if entry_data is not None:
+        session_manager = entry_data.get("session_manager")
+        if session_manager is not None:
+            session_manager.close()
+
     return True

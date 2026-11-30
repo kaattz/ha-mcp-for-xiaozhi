@@ -19,12 +19,82 @@ from .types import WsMCPServerConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
+CONNECT_TASK_KEY = "connect_task"
+
 
 async def async_setup_entry(hass: HomeAssistant,  entry: WsMCPServerConfigEntry) -> bool:
-    """Set up MCP Server from a config entry."""
-    hass.async_create_task(_connect_loop(hass, entry))
-    #hass.async_create_task(_connect_to_client(hass, entry))
+    """Set up MCP Server from a config entry.
+
+    The reconnect loop is a *config entry background task*, not a plain
+    ``hass.async_create_task``. That distinction matters:
+
+    - A plain task lands in ``hass._tasks``, which Home Assistant waits on. The
+      loop never returns, so every restart logged
+      "Task ... was still running after final writes shutdown stage;
+      Integrations should cancel non-critical tasks when receiving the stop
+      event to prevent delaying shutdown".
+    - A reload did not cancel the previous loop either, so each reload left the
+      old loop running next to the new one. A log from a support session showed
+      three live ``_connect_loop`` tasks at once, i.e. three concurrent
+      websockets to the Xiaozhi cloud answering ``tools/list``.
+
+    A config entry background task is cancelled automatically when the entry is
+    unloaded and when Home Assistant stops, which fixes both. The task is also
+    kept on the entry so teardown can await its cancellation deterministically.
+    """
+    task = _create_background_task(
+        hass,
+        entry,
+        _connect_loop(hass, entry),
+        name=f"{DOMAIN} connect loop",
+    )
+    _entry_runtime(hass, entry)[CONNECT_TASK_KEY] = task
+    entry.async_on_unload(lambda: _cancel_connect_task(task))
     return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: WsMCPServerConfigEntry) -> bool:
+    """Stop the reconnect loop and its session before the entry unloads."""
+    await _stop_connect_loop(hass, entry)
+    return True
+
+
+def _create_background_task(
+    hass: HomeAssistant,
+    entry: WsMCPServerConfigEntry,
+    coro,
+    name: str,
+):
+    """Create a task tied to the config entry lifecycle."""
+    creator = getattr(entry, "async_create_background_task", None)
+    if creator is not None:
+        return creator(hass, coro, name)
+    # Older Home Assistant: still create a background task so it does not block
+    # the awaited task set at shutdown.
+    return hass.async_create_background_task(coro, name)
+
+
+def _entry_runtime(hass: HomeAssistant, entry: WsMCPServerConfigEntry) -> dict:
+    """Return the mutable per-entry bookkeeping dict."""
+    return hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
+
+
+def _cancel_connect_task(task) -> None:
+    """Cancel the connect task if it is still running."""
+    if task is not None and not task.done():
+        task.cancel()
+
+
+async def _stop_connect_loop(hass: HomeAssistant, entry: WsMCPServerConfigEntry) -> None:
+    """Cancel the connect task and wait for it to finish."""
+    task = hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get(CONNECT_TASK_KEY)
+    if task is None or task.done():
+        return
+    task.cancel()
+    # `asyncio.wait` never raises the task's own cancellation and returns after
+    # the timeout, so a socket read that ignores cancellation cannot stall the
+    # unload.
+    await asyncio.wait({task}, timeout=10)
 
 def async_get_config_entry(hass: HomeAssistant) -> WsMCPServerConfigEntry:
     """Get the first enabled MCP server config entry."""
@@ -36,6 +106,15 @@ def async_get_config_entry(hass: HomeAssistant) -> WsMCPServerConfigEntry:
     if len(config_entries) > 1:
         raise RuntimeError("Found multiple Model Context Protocol configurations")
     return config_entries[0]
+
+
+def _set_status(
+    hass: HomeAssistant,
+    entry: WsMCPServerConfigEntry,
+    status: str,
+) -> None:
+    """Publish the connection status entity for this entry."""
+    hass.states.async_set(f"{DOMAIN}.{entry.entry_id}_status", status)
 
 
 async def _context_with_admin_user(hass: HomeAssistant) -> Context:
@@ -70,16 +149,28 @@ async def _first_admin_user_id(hass: HomeAssistant) -> str | None:
 
 
 async def _connect_loop(hass: HomeAssistant, entry: WsMCPServerConfigEntry) -> None:
-    """Reconnect on failure loop."""
-    while True:
-        try:
-            _LOGGER.info("mcp websocket.py loop")
-            if await _connect_to_client(hass, entry) == False:
-                break
-        except Exception as e:
-            _LOGGER.warning("mcp WebSocket disconnected or failed: %s", e)
-        _LOGGER.info("mcp websocket.py retry after 20 seconds")
-        await asyncio.sleep(20)  # 20秒后重连
+    """Reconnect on failure loop.
+
+    Returns cleanly on cancellation so unloading the entry or stopping Home
+    Assistant leaves no task behind.
+    """
+    try:
+        while True:
+            try:
+                _LOGGER.info("mcp websocket.py loop")
+                if await _connect_to_client(hass, entry) == False:
+                    break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _LOGGER.warning("mcp WebSocket disconnected or failed: %s", e)
+            _LOGGER.info("mcp websocket.py retry after 20 seconds")
+            await asyncio.sleep(20)  # 20秒后重连
+    except asyncio.CancelledError:
+        _LOGGER.info("mcp connect loop cancelled")
+        raise
+    finally:
+        _set_status(hass, entry, "disconnected")
 
 async def _connect_to_client(hass: HomeAssistant, entry: WsMCPServerConfigEntry) -> None:
     """Connect to external WebSocket endpoint as MCP server."""
